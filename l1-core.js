@@ -206,8 +206,10 @@ export function seasonBaseline({ season, seasons }) {
  *   centerPct: 基準線(1,000L)の位置(通常50)
  *   side    : 基準線に対して 'up'（上回る）/'down'（下回る）/'zero'
  */
-export function pointsBar({ points, baseline = 1000 }) {
-  const max = Math.max(1, baseline * 2);
+export function pointsBar({ points, baseline = 1000, max: maxOpt = null }) {
+  // max を渡せば右端の基準をそれにする（順位タブでは1位のポイント＝右端）
+  const mv = Number(maxOpt);
+  const max = Math.max(1, Number.isFinite(mv) && mv > 0 ? mv : baseline * 2);
   const p = Number(points) || 0;
   const fillPct = Math.max(0, Math.min(100, (p / max) * 100));
   const centerPct = Math.max(0, Math.min(100, (baseline / max) * 100));
@@ -404,6 +406,66 @@ export function podiumFlags({ rank, maxRank, total } = {}) {
     // mx > 1 が「順位に差がある」条件。全員同率1位なら最下位は存在しない。
     isLast: mx > 1 && r === mx && t > 1,
   };
+}
+
+/** 持ち越し連鎖に含まれるシーズンIDを root→対象 の順で返す（順位タブが合算している範囲） */
+export function seasonChainIds(season, seasons) {
+  if (!season) return [];
+  const byId = new Map((seasons || []).map(s => [s.id, s]));
+  const out = [];
+  const guard = new Set();
+  let cur = season, depth = 0;
+  while (cur && !guard.has(cur.id) && depth < 50) {
+    out.unshift(cur.id);
+    guard.add(cur.id);
+    cur = cur.carryover_from ? byId.get(cur.carryover_from) : null;
+    depth++;
+  }
+  return out;
+}
+
+/**
+ * 獲得ポイント詳細。Divisionごとに「どの項目で何件・合計何ポイント」を集計する。
+ * events は対象範囲のもののみ渡す（void除外はここで行う）。
+ * 戻り値: [{division_id, name, display_order, total, count, items:[{category,label,kind,count,points}]}]
+ *   items は 合計ptの降順（加点が上、減点が下）→ 件数降順 → 項目名
+ */
+export function calcPointBreakdown({ divisions, rules, events }) {
+  const rmap = new Map((rules || []).map(r => [r.id, r]));
+  const rows = (divisions || [])
+    .filter(d => d.is_active !== false && d.in_ranking !== false)
+    .map(d => ({ division_id: d.id, name: d.name, display_order: d.display_order ?? 0,
+                 total: 0, count: 0, _m: new Map() }));
+  const byId = new Map(rows.map(r => [r.division_id, r]));
+
+  for (const e of events || []) {
+    if (!e || e.voided_at) continue;
+    const row = byId.get(e.division_id);
+    if (!row) continue;
+    const r = rmap.get(e.rule_id);
+    const category = r?.category ?? '(不明)';
+    const label = r?.label ?? '';
+    const pts = Number(e.points) || 0;
+    const kind = r?.kind ?? (pts >= 0 ? 'add' : 'deduct');
+    const key = e.rule_id ?? (category + '｜' + label);
+    const it = row._m.get(key) || { category, label, kind, count: 0, points: 0 };
+    it.count += 1;
+    it.points += pts;
+    row._m.set(key, it);
+    row.total += pts;
+    row.count += 1;
+  }
+
+  for (const row of rows) {
+    row.items = [...row._m.values()].sort((a, b) =>
+      b.points - a.points || b.count - a.count ||
+      String(a.category + a.label).localeCompare(String(b.category + b.label), 'ja'));
+    delete row._m;
+  }
+  // 合計ptの降順（順位タブと並びを揃える）
+  return rows.sort((a, b) =>
+    b.total - a.total || a.display_order - b.display_order ||
+    String(a.name).localeCompare(String(b.name), 'ja'));
 }
 
 /** シーズン切替（管理画面用）: 現activeをfalse→対象をtrueの2段更新の順序を返す */

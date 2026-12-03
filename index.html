@@ -265,6 +265,22 @@
     .shake { animation:none !important; }
   }
 
+  /* 獲得ポイント詳細 */
+  .bk-card { margin-bottom:14px; }
+  .bk-head { display:flex; align-items:center; gap:10px; padding-bottom:10px; margin-bottom:10px;
+             border-bottom:1px solid var(--line); }
+  .bk-head .medallion { flex:0 0 auto; }
+  .bk-name { font-weight:900; font-size:17px; letter-spacing:.02em; }
+  .bk-total { margin-left:auto; font-weight:900; font-size:19px; white-space:nowrap; }
+  .bk-cnt { color:var(--muted); font-size:12px; font-weight:700; margin-left:8px; }
+  .bk-tbl { width:100%; border-collapse:collapse; font-size:14px; }
+  .bk-tbl th { text-align:left; padding:6px 10px; color:var(--muted); font-weight:700; font-size:12px; }
+  .bk-tbl th.num, .bk-tbl td.num { text-align:right; white-space:nowrap; }
+  .bk-tbl td { padding:9px 10px; border-top:1px solid rgba(120,180,255,.12); vertical-align:top; }
+  .bk-tbl td.it { word-break:keep-all; }
+  .bk-tbl tr td.num.pt { font-weight:800; }
+  .bk-empty { color:var(--muted); padding:6px 10px; }
+
   /* 申請状況タブ */
   .reqtbl { width:100%; border-collapse:collapse; font-size:14px; }
   .reqtbl th { text-align:left; padding:8px 10px; color:var(--muted); font-weight:700;
@@ -348,6 +364,7 @@
 
   <div class="tabs">
     <button id="tabSeason" class="active">順位</button>
+    <button id="tabBreak">獲得ポイント詳細</button>
     <button id="tabAnnual">年間集計</button>
     <button id="tabCriteria">判定基準</button>
     <button id="tabApply">ポイント申請</button>
@@ -367,6 +384,11 @@
       <div id="feedBody"></div>
       <div id="feedPager" class="pager"></div>
     </div>
+  </section>
+
+  <section id="secBreak" class="hidden">
+    <div class="banner"><span class="tri">▶▶▶</span><span id="breakTitle">獲得ポイント詳細</span><span class="tri">◀◀◀</span></div>
+    <div id="breakBody"></div>
   </section>
 
   <!-- 年間集計 -->
@@ -444,6 +466,7 @@ import { SUPABASE_URL, SUPABASE_ANON_KEY } from './config.js';
 import {
   isBlackout, isAnnualBlackout, seasonForDate, calcStandingsCarry, calcAnnualStandings,
   validateRequestInput, groupRules, buildFeed, formatPoints, seasonBaseline, pointsBar, pyramidWidth, annualTermLabel, rankGaps, leadOverSecond,
+  seasonChainIds, calcPointBreakdown,
   fiscalTerm, isSecondHalf, seasonCountdown,
   filterNameItems, eventsForSeasons, seasonIdsForCycle, podiumFlags,
 } from './l1-core.js';
@@ -521,13 +544,15 @@ function skullSVG() {
 function renderPyramid(container, rows, baseline) {
   const total = rows.length;
   const maxRank = rows.length ? Math.max(...rows.map(r => r.rank)) : 0;
+  // バーの右端＝1位のポイント、左端＝0。1位が常に満タンになる
+  const topPoints = rows.length ? Math.max(...rows.map(r => Number(r.points) || 0)) : 0;
   container.innerHTML = '<div id="podium"></div>';
   const podium = container.querySelector('#podium');
   rows.forEach((r, i) => {
     // 全Divisionが同率1位のときは最下位を作らず、全員を1位扱いにする
     const { isChamp, isLast } = podiumFlags({ rank: r.rank, maxRank, total });
     const width = pyramidWidth(r.rank, total);
-    const bar = pointsBar({ points:r.points, baseline });
+    const bar = pointsBar({ points:r.points, baseline, max: topPoints });
     // メダル色は「順位」で決定（同順位は同じ色）。最下位は危険色。
     const mcls = isLast ? 'm-danger'
       : r.rank === 1 ? 'm-gold'
@@ -659,6 +684,61 @@ function renderFeed(key = 'feed', events) {
     const n = parseInt(b.dataset.pg, 10);
     if (!Number.isNaN(n) && n >= 1 && n <= pages) { feedPageState[key] = n - 1; renderFeed(key); }
   }));
+}
+
+function renderBreakdown() {
+  const body = $('breakBody');
+  if (!body) return;
+  const season = state.seasons.find(s => s.is_active)
+    || state.seasons.find(s => s.id === state.selectedSeasonId)
+    || state.seasons.at(-1);
+  if (!season) { body.innerHTML = '<div class="card muted">シーズンがありません</div>'; return; }
+  $('breakTitle').textContent = (fiscalTerm(todayISO()).label || season.name) + ' 獲得ポイント詳細';
+
+  // 順位タブが合算している範囲（持ち越し連鎖）と同じイベントを対象にする
+  const ids = new Set(seasonChainIds(season, state.seasons));
+  const events = (state.events || []).filter(e => ids.has(e.season_id));
+  const breakdown = calcPointBreakdown({ divisions: state.divisions, rules: state.rules, events });
+  const bmap = new Map(breakdown.map(b => [b.division_id, b]));
+
+  // 順位・メダルは順位タブと同じ基準で決める（同順位・最下位の扱いを揃える）
+  const dv = state.divisions.filter(d => d.is_active !== false && d.in_ranking !== false);
+  const eventsBySeason = new Map(state.seasons.map(sz => [sz.id, state.events.filter(e => e.season_id === sz.id)]));
+  const standings = calcStandingsCarry({ season, seasons: state.seasons, divisions: dv, eventsBySeason });
+  const maxRank = standings.length ? Math.max(...standings.map(x => x.rank)) : 0;
+  const total = standings.length;
+
+  if (!standings.length) { body.innerHTML = '<div class="card muted">Divisionがありません</div>'; return; }
+
+  body.innerHTML = standings.map(st => {
+    const r = bmap.get(st.division_id) || { name: st.name, total: 0, count: 0, items: [] };
+    const { isChamp, isLast } = podiumFlags({ rank: st.rank, maxRank, total });
+    const mcls = isLast ? 'm-danger'
+      : st.rank === 1 ? 'm-gold'
+      : st.rank === 2 ? 'm-silver'
+      : st.rank === 3 ? 'm-bronze'
+      : 'm-blue';
+    const deco = isLast ? '' : (st.rank === 1 ? ' deco-laurel' : st.rank === 2 ? ' deco-stars' : st.rank === 3 ? ' deco-diamond' : '');
+    const badge = isChamp ? crownSVG() : (isLast ? skullSVG() : `<span class="mnum">${st.rank}</span>`);
+    const items = r.items.length
+      ? `<table class="bk-tbl"><thead><tr><th>項目</th><th class="num">件数</th><th class="num">pt</th></tr></thead><tbody>`
+        + r.items.map(it => `<tr>
+             <td class="it">${esc([it.category, it.label].filter(Boolean).join('｜'))}</td>
+             <td class="num">${it.count}</td>
+             <td class="num pt ${it.points >= 0 ? 'add' : 'deduct'}">${esc(formatPoints(it.points))}</td>
+           </tr>`).join('')
+        + '</tbody></table>'
+      : '<div class="bk-empty">記録なし</div>';
+    return `<div class="card bk-card">
+      <div class="bk-head">
+        <div class="medallion ${mcls}${deco}">${badge}</div>
+        <div class="bk-name">${esc(r.name)}${isLast ? '<span class="last-tag">最下位</span>' : ''}</div>
+        <div class="bk-total ${r.total >= 0 ? 'add' : 'deduct'}">${esc(formatPoints(r.total))}<span style="font-size:13px"> L</span>
+          <span class="bk-cnt">${r.count}件</span></div>
+      </div>
+      ${items}
+    </div>`;
+  }).join('');
 }
 
 function renderAnnual() {
@@ -1098,8 +1178,9 @@ async function dashSubmitNewPassword() {
 async function dashLogout() { await sb.auth.signOut(); location.reload(); }
 
 function switchTab(tab) {
-  const map = [['tabSeason','secSeason'],['tabAnnual','secAnnual'],['tabCriteria','secCriteria'],['tabApply','secApply'],['tabMyReq','secMyReq']];
+  const map = [['tabSeason','secSeason'],['tabBreak','secBreak'],['tabAnnual','secAnnual'],['tabCriteria','secCriteria'],['tabApply','secApply'],['tabMyReq','secMyReq']];
   for (const [btn, sec] of map) { $(btn).classList.toggle('active', btn === tab); $(sec).classList.toggle('hidden', btn !== tab); }
+  if (tab === 'tabBreak') renderBreakdown();
   if (tab === 'tabAnnual') renderAnnual();
   if (tab === 'tabCriteria') renderCriteria();
   if (tab === 'tabApply') { applyView('form'); loadMembersIntoForm(); }
@@ -1463,6 +1544,7 @@ async function init() {
   $('tabSeason').addEventListener('click', () => switchTab('tabSeason'));
   $('tabAnnual').addEventListener('click', () => switchTab('tabAnnual'));
   $('tabCriteria').addEventListener('click', () => switchTab('tabCriteria'));
+  $('tabBreak').addEventListener('click', () => switchTab('tabBreak'));
   $('tabApply').addEventListener('click', () => switchTab('tabApply'));
   $('tabMyReq').addEventListener('click', () => switchTab('tabMyReq'));
   $('apRule').addEventListener('change', updateApPreview);
