@@ -57,6 +57,15 @@
   .pwwrap .eye:hover { opacity: 1; }
   .pwwrap .eye { display:flex; align-items:center; }
   .pwwrap .eye svg { width:22px; height:22px; display:block; }
+  /* 個人成績の内訳アコーディオン */
+  tr.ind-row { cursor: pointer; }
+  tr.ind-row:hover > td { background: var(--panel2); }
+  .ind-caret { display: inline-block; width: 12px; color: var(--muted); font-size: 10px; margin-right: 6px; transition: transform .12s; }
+  tr.ind-row.open .ind-caret { transform: rotate(90deg); color: var(--accent); }
+  tr.ind-detail > td { background: rgba(0,0,0,.18); padding: 2px 6px 10px 32px; }
+  table.ind-sub { width: auto; min-width: 240px; font-size: 12px; }
+  table.ind-sub th, table.ind-sub td { padding: 5px 14px 5px 0; border-bottom: 1px dashed var(--line); word-break: keep-all; }
+  table.ind-sub td.num, table.ind-sub th.num { text-align: right; padding-right: 0; width: 48px; }
 </style>
 </head>
 <body>
@@ -361,10 +370,16 @@ async function reloadAll() {
   // クライアント集計はできない。失敗は沈黙させず画面に理由を出す。
   state.individual = null;
   state.individualError = null;
+  state.individualBreak = null;
+  state.individualBreakError = null;
   if (state.canIndividual) {
     const { data: ind, error: indErr } = await sb.rpc('l1_individual_totals');
     if (indErr) state.individualError = indErr.message || String(indErr);
     else state.individual = Array.isArray(ind) ? ind : [];
+    // 内訳（項目別の件数）。l1_30のRPC l1_individual_breakdown。
+    const { data: bd, error: bdErr } = await sb.rpc('l1_individual_breakdown');
+    if (bdErr) state.individualBreakError = bdErr.message || String(bdErr);
+    else state.individualBreak = Array.isArray(bd) ? bd : [];
   }
   // 承認進捗（全通常管理者の承認が必須。l1_25で追加したRPC）
   state.progress = new Map();
@@ -754,14 +769,55 @@ function renderIndividual() {
   const ranked = [];
   rows.forEach((r, i) => { const rank = (i > 0 && rows[i - 1].pts === r.pts) ? ranked[i - 1].rank : i + 1; ranked.push({ ...r, rank }); });
 
-  $('indBody').innerHTML = scope + `<table><thead><tr><th>順位</th><th>獲得者</th><th>所属</th><th style="text-align:right">合計pt</th><th style="text-align:right">件数</th></tr></thead><tbody>` +
-    ranked.map(r => `<tr>
+  // 内訳（項目別の件数）を獲得者名でまとめる。名前のキーはRPC側と同じ btrim 済みの文字列。
+  const bmap = new Map();
+  (state.individualBreak || []).forEach(b => {
+    const nm = String(b.earner_name || '').trim();
+    if (!nm) return;
+    const arr = bmap.get(nm) || [];
+    arr.push({
+      item: [b.category, b.label].map(v => String(v ?? '').trim()).filter(Boolean).join('｜'),
+      cnt: Number(b.event_count || 0),
+    });
+    bmap.set(nm, arr);
+  });
+  const canOpen = state.individualBreak !== null;
+  const bnote = state.individualBreakError
+    ? `<div class="muted" style="margin-bottom:6px;color:var(--deduct)">内訳を読み込めませんでした: ${esc(state.individualBreakError)}`
+      + (/does not exist|schema cache|could not find/i.test(state.individualBreakError)
+          ? '（l1_30が未適用の可能性があります）' : '') + '</div>'
+    : '';
+
+  $('indBody').innerHTML = scope + bnote + `<table><thead><tr><th>順位</th><th>獲得者</th><th>所属</th><th style="text-align:right">合計pt</th><th style="text-align:right">件数</th></tr></thead><tbody>` +
+    ranked.map((r, i) => {
+      const main = `<tr class="${canOpen ? 'ind-row' : ''}" data-idx="${i}">
       <td style="text-align:center;font-weight:900" class="${r.rank === 1 ? 'rank1' : ''}">${r.rank}</td>
-      <td>${esc(r.name)}</td>
+      <td class="col-name">${canOpen ? '<span class="ind-caret">▶</span>' : ''}${esc(r.name)}</td>
       <td class="muted">${esc(dName(r.division_id) === '(不明)' ? '' : dName(r.division_id))}</td>
       <td style="text-align:right;font-weight:900">${Number(r.pts).toLocaleString()} L</td>
       <td style="text-align:right" class="muted">${r.cnt}</td>
-    </tr>`).join('') + '</tbody></table>';
+    </tr>`;
+      if (!canOpen) return main;
+      const items = bmap.get(r.name) || [];
+      const detail = items.length
+        ? `<table class="ind-sub"><thead><tr><th>項目</th><th class="num">件数</th></tr></thead><tbody>`
+          + items.map(it => `<tr><td>${esc(it.item || '(不明)')}</td><td class="num">${it.cnt}</td></tr>`).join('')
+          + '</tbody></table>'
+        : '<div class="muted">内訳なし</div>';
+      return main + `<tr class="ind-detail hidden" data-idx="${i}"><td colspan="5">${detail}</td></tr>`;
+    }).join('') + '</tbody></table>';
+
+  // アコーディオン（初期は全て閉じる・複数同時に開ける）
+  const indBody = $('indBody');
+  indBody.onclick = (e) => {
+    const tr = e.target.closest('tr.ind-row');
+    if (!tr || !indBody.contains(tr)) return;
+    const det = indBody.querySelector(`tr.ind-detail[data-idx="${tr.dataset.idx}"]`);
+    if (!det) return;
+    const willOpen = det.classList.contains('hidden');
+    det.classList.toggle('hidden', !willOpen);
+    tr.classList.toggle('open', willOpen);
+  };
 }
 
 function memberNameOptions(selectedName) {
